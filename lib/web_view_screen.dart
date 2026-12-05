@@ -83,11 +83,18 @@ class _WebViewScreenState extends State<WebViewScreen> {
                 )
               : null,
         ),
-        floatingActionButton: FloatingActionButton(
-          backgroundColor: Colors.white,
-          foregroundColor: AppConfig.fabColor,
-          onPressed: _openScanner,
-          child: const Icon(Icons.qr_code_scanner, color: AppConfig.fabColor),
+        floatingActionButton: AnimatedPadding(
+          duration: const Duration(milliseconds: 150),
+          curve: Curves.easeOut,
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.viewInsetsOf(context).bottom,
+          ),
+          child: FloatingActionButton(
+            backgroundColor: Colors.white,
+            foregroundColor: AppConfig.fabColor,
+            onPressed: _openScanner,
+            child: const Icon(Icons.qr_code_scanner, color: AppConfig.fabColor),
+          ),
         ),
         body: InAppWebView(
           key: const ValueKey('precificacaoWebView'),
