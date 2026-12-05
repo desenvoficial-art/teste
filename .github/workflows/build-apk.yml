@@ -5,6 +5,9 @@ on:
   push:
     branches: [main, master]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -47,12 +50,39 @@ jobs:
       - name: Pub get
         run: flutter pub get
 
-      - name: Build release APK (arm64-v8a)
-        run: flutter build apk --release --target-platform android-arm64
+      - name: Patch plugins for AGP 9 (proguard default file)
+        run: |
+          grep -rl "proguard-android.txt" "$HOME/.pub-cache/hosted/pub.dev" \
+            --include=build.gradle --include=build.gradle.kts 2>/dev/null \
+            | while read -r f; do
+                sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g' "$f"
+              done
 
-      - name: Upload APK
+      - name: Read version
+        id: version
+        run: |
+          ver=$(sed -n 's/^version: //p' pubspec.yaml | cut -d'+' -f1 | tr -d ' ')
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Versão: $ver (build ${{ github.run_number }})"
+
+      - name: Build release APK (arm64-v8a)
+        run: |
+          flutter build apk --release --target-platform android-arm64 \
+            --build-name=${{ steps.version.outputs.version }} \
+            --build-number=${{ github.run_number }}
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: precificacao-flutter-arm64-release
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }} (build ${{ github.run_number }})
+          files: build/app/outputs/flutter-apk/app-release.apk
+          generate_release_notes: true
+          fail_on_unmatched_files: true
