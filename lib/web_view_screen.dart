@@ -1,0 +1,316 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import 'barcode_scanner_page.dart';
+import 'config.dart';
+import 'download_service.dart';
+
+class WebViewScreen extends StatefulWidget {
+  const WebViewScreen({super.key});
+
+  @override
+  State<WebViewScreen> createState() => _WebViewScreenState();
+}
+
+class _WebViewScreenState extends State<WebViewScreen> {
+  static const String _desktopViewportScript =
+      "(function(){var head=document.head||document.getElementsByTagName('head')[0];"
+      "if(!head){return;}var meta=document.querySelector('meta[name=\"viewport\"]');"
+      "if(!meta){meta=document.createElement('meta');meta.setAttribute('name','viewport');"
+      "head.appendChild(meta);}meta.setAttribute('content','width=1280, user-scalable=yes');})();";
+
+  InAppWebViewController? _controller;
+  String _title = AppConfig.appTitle;
+  bool _loading = true;
+  int _progress = 0;
+  final Map<String, BlobBuffer> _blobBuffers = {};
+
+  late final PullToRefreshController _pullToRefreshController =
+      PullToRefreshController(
+    settings: PullToRefreshSettings(
+      color: AppConfig.fabColor,
+      backgroundColor: Colors.white,
+    ),
+    onRefresh: () async {
+      if (Platform.isAndroid) {
+        await _controller?.reload();
+        await _pullToRefreshController.endRefreshing();
+      }
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop) {
+          return;
+        }
+        final controller = _controller;
+        if (controller != null && await controller.canGoBack()) {
+          await controller.goBack();
+        } else {
+          await SystemNavigator.pop();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          backgroundColor: AppConfig.toolbarColor,
+          foregroundColor: Colors.black,
+          elevation: 0,
+          title: Text(_title, maxLines: 1, overflow: TextOverflow.ellipsis),
+          systemOverlayStyle: const SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: Brightness.dark,
+            statusBarBrightness: Brightness.light,
+          ),
+          bottom: _loading
+              ? PreferredSize(
+                  preferredSize: const Size.fromHeight(3),
+                  child: LinearProgressIndicator(
+                    value: _progress <= 0 ? null : _progress / 100,
+                    color: AppConfig.fabColor,
+                    backgroundColor: Colors.white,
+                  ),
+                )
+              : null,
+        ),
+        floatingActionButton: FloatingActionButton(
+          backgroundColor: Colors.white,
+          foregroundColor: AppConfig.fabColor,
+          onPressed: _openScanner,
+          child: const Icon(Icons.qr_code_scanner, color: AppConfig.fabColor),
+        ),
+        body: InAppWebView(
+          initialUrlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
+          initialSettings: InAppWebViewSettings(
+            javaScriptEnabled: true,
+            useShouldOverrideUrlLoading: true,
+            useWideViewPort: true,
+            loadWithOverviewMode: true,
+            supportZoom: true,
+            builtInZoomControls: true,
+            displayZoomControls: false,
+            thirdPartyCookiesEnabled: true,
+            domStorageEnabled: true,
+            databaseEnabled: true,
+            mediaPlaybackRequiresUserGesture: false,
+            allowFileAccess: false,
+            allowContentAccess: true,
+            mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+            cacheEnabled: true,
+            userAgent:
+                AppConfig.desktopMode ? AppConfig.desktopUserAgent : "",
+          ),
+          pullToRefreshController: _pullToRefreshController,
+          onWebViewCreated: (controller) {
+            _controller = controller;
+            controller.addJavaScriptHandler(
+              handlerName: 'blobDownload',
+              callback: (args) {
+                if (args.length < 4) {
+                  return;
+                }
+                final id = args[0].toString();
+                final chunk = args[1] as String? ?? "";
+                final isLast = args[2] == true;
+                final buffer = _blobBuffers[id];
+                if (buffer == null) {
+                  return;
+                }
+                buffer.base64.write(chunk);
+                if (isLast) {
+                  _blobBuffers.remove(id);
+                  DownloadService.saveBlobBuffer(context, buffer);
+                }
+              },
+            );
+          },
+          onLoadStop: (controller, url) async {
+            await _pullToRefreshController.endRefreshing();
+            if (AppConfig.desktopMode) {
+              await controller.evaluateJavascript(
+                source: _desktopViewportScript,
+              );
+            }
+          },
+          onProgressChanged: (controller, progress) {
+            setState(() {
+              _progress = progress;
+              _loading = progress < 100;
+            });
+            if (progress >= 100) {
+              _pullToRefreshController.endRefreshing();
+            }
+          },
+          onTitleChanged: (controller, title) {
+            final value = title?.trim();
+            if (value != null && value.isNotEmpty) {
+              setState(() => _title = value);
+            }
+          },
+          shouldOverrideUrlLoading: (controller, action) async {
+            final uri = action.request.url;
+            if (uri == null) {
+              return NavigationActionPolicy.ALLOW;
+            }
+            final scheme = uri.scheme.toLowerCase();
+            if (scheme == "blob") {
+              await _startBlobDownload(uri.toString());
+              return NavigationActionPolicy.CANCEL;
+            }
+            if (scheme != "http" && scheme != "https") {
+              await _openExternal(uri.toString());
+              return NavigationActionPolicy.CANCEL;
+            }
+            final host = uri.host.toLowerCase();
+            final allowed = AppConfig.allowedDomains
+                .any((domain) => host == domain || host.endsWith(".$domain"));
+            if (!allowed) {
+              await _openExternal(uri.toString());
+              return NavigationActionPolicy.CANCEL;
+            }
+            return NavigationActionPolicy.ALLOW;
+          },
+          onDownloadStartRequest: (controller, request) async {
+            await DownloadService.handle(context, controller, request);
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openExternal(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) {
+      return;
+    }
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  Future<void> _openScanner() async {
+    final value = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => const BarcodeScannerPage(),
+        fullscreenDialog: true,
+      ),
+    );
+    if (value == null || value.trim().isEmpty) {
+      return;
+    }
+    await _controller?.evaluateJavascript(
+      source: _buildFillScript(value.trim()),
+    );
+  }
+
+  Future<void> _startBlobDownload(String blobUrl) async {
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    final fileName = "download_${DateTime.now().millisecondsSinceEpoch}";
+    _blobBuffers[id] = BlobBuffer(fileName: fileName);
+    await _controller?.evaluateJavascript(
+      source: _buildBlobScript(blobUrl, id),
+    );
+  }
+
+  String _buildBlobScript(String blobUrl, String id) {
+    final jsUrl = jsonEncode(blobUrl);
+    final jsId = jsonEncode(id);
+    return '''
+(function(){
+  var url = $jsUrl;
+  var id = $jsId;
+  fetch(url).then(function(r){return r.blob();}).then(function(blob){
+    var reader = new FileReader();
+    reader.onloadend = function(){
+      try {
+        var result = typeof reader.result === 'string' ? reader.result : '';
+        var comma = result.indexOf(',');
+        var base64 = comma >= 0 ? result.substring(comma + 1) : result;
+        var chunkSize = 262144;
+        var index = 0;
+        function sendNext(){
+          if (index >= base64.length) {
+            window.flutter_inappwebview.callHandler('blobDownload', id, '', true, '');
+            return;
+          }
+          var chunk = base64.substring(index, index + chunkSize);
+          index += chunkSize;
+          var isLast = index >= base64.length;
+          window.flutter_inappwebview.callHandler('blobDownload', id, chunk, isLast, '');
+          setTimeout(sendNext, 0);
+        }
+        sendNext();
+      } catch (e) {}
+    };
+    reader.readAsDataURL(blob);
+  }).catch(function(){});
+})();
+''';
+  }
+
+  String _buildFillScript(String value) {
+    final jsValue = jsonEncode(value);
+    final jsInput = jsonEncode(AppConfig.eanInputSelector);
+    final jsButton = jsonEncode(AppConfig.searchButtonSelector);
+    return '''
+(function() {
+  var value = $jsValue;
+  var input = document.querySelector($jsInput);
+  if (!input) { input = document.activeElement; }
+  if (!input) { return; }
+  try {
+    if (document.activeElement === input) { input.blur(); }
+    if (input.tagName === 'INPUT') {
+      var inputSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      inputSetter.call(input, value);
+    } else if (input.tagName === 'TEXTAREA') {
+      var textareaSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      textareaSetter.call(input, value);
+    } else if (input.isContentEditable) {
+      input.textContent = value;
+    } else {
+      return;
+    }
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  } catch (error) {}
+  var attempts = 0;
+  var timer = setInterval(function() {
+    attempts++;
+    var button = document.querySelector($jsButton);
+    if (button && !button.disabled) {
+      clearInterval(timer);
+      button.click();
+      return;
+    }
+    if (attempts >= 20) {
+      clearInterval(timer);
+      var enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+      input.dispatchEvent(new KeyboardEvent('keydown', enterInit));
+      input.dispatchEvent(new KeyboardEvent('keypress', enterInit));
+      input.dispatchEvent(new KeyboardEvent('keyup', enterInit));
+      setTimeout(function() {
+        var fallbackButton = document.querySelector($jsButton);
+        if (fallbackButton && !fallbackButton.disabled) {
+          fallbackButton.click();
+          return;
+        }
+        var form = input.closest('form');
+        if (form && form.requestSubmit) {
+          try { form.requestSubmit(); } catch (error) {}
+        }
+      }, 400);
+    }
+  }, 150);
+})();
+''';
+  }
+}

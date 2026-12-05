@@ -1,0 +1,15 @@
+# This file tracks properties of this Flutter project.
+version:
+  revision: "7ba05ddf"
+  channel: "stable"
+
+project_type: app
+
+migration:
+  platforms:
+    - platform: root
+      create_revision: 7ba05ddf
+      base_revision: 7ba05ddf
+    - platform: android
+      create_revision: 7ba05ddf
+      base_revision: 7ba05ddf
