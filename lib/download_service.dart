@@ -92,6 +92,38 @@ class DownloadService {
     }
   }
 
+  static Future<File> downloadToTemp({
+    required String url,
+    String? fileName,
+    String? userAgent,
+    String? cookie,
+    String? referer,
+  }) async {
+    final dir = await getTemporaryDirectory();
+    final rawName = fileName?.trim();
+    var safeName = (rawName == null || rawName.isEmpty)
+        ? 'documento_${DateTime.now().millisecondsSinceEpoch}.pdf'
+        : _sanitize(rawName);
+    if (!safeName.toLowerCase().endsWith('.pdf')) {
+      safeName = '$safeName.pdf';
+    }
+    final path = await _uniquePath(dir, safeName);
+    await Dio().download(
+      url,
+      path,
+      options: Options(
+        followRedirects: true,
+        headers: {
+          if (userAgent != null && userAgent.isNotEmpty)
+            'User-Agent': userAgent,
+          if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+          if (referer != null) 'Referer': referer,
+        },
+      ),
+    );
+    return File(path);
+  }
+
   static Future<void> saveBlobBuffer(
     BuildContext context,
     BlobBuffer buffer,

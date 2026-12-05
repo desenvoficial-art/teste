@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'barcode_scanner_page.dart';
 import 'config.dart';
 import 'download_service.dart';
+import 'pdf_viewer_page.dart';
 
 class WebViewScreen extends StatefulWidget {
   const WebViewScreen({super.key});
@@ -60,6 +61,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
         }
       },
       child: Scaffold(
+        resizeToAvoidBottomInset: false,
         appBar: AppBar(
           backgroundColor: AppConfig.toolbarColor,
           foregroundColor: Colors.black,
@@ -88,6 +90,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
           child: const Icon(Icons.qr_code_scanner, color: AppConfig.fabColor),
         ),
         body: InAppWebView(
+          key: const ValueKey('precificacaoWebView'),
           initialUrlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
           initialSettings: InAppWebViewSettings(
             javaScriptEnabled: true,
@@ -161,6 +164,10 @@ class _WebViewScreenState extends State<WebViewScreen> {
               return NavigationActionPolicy.ALLOW;
             }
             final scheme = uri.scheme.toLowerCase();
+            if (_isPdfUrl(uri.toString())) {
+              await _openPdf(uri.toString());
+              return NavigationActionPolicy.CANCEL;
+            }
             if (scheme == "blob") {
               await _startBlobDownload(uri.toString());
               return NavigationActionPolicy.CANCEL;
@@ -179,8 +186,69 @@ class _WebViewScreenState extends State<WebViewScreen> {
             return NavigationActionPolicy.ALLOW;
           },
           onDownloadStartRequest: (controller, request) async {
+            final url = request.url.toString();
+            final fileName = request.suggestedFilename ?? "";
+            final mimeType = request.mimeType ?? "";
+            final isPdf = mimeType.toLowerCase().contains("pdf") ||
+                fileName.toLowerCase().endsWith(".pdf") ||
+                _isPdfUrl(url);
+            if (isPdf) {
+              await _openPdf(
+                url,
+                userAgent: request.userAgent,
+                fileName: fileName.isNotEmpty ? fileName : null,
+              );
+              return;
+            }
             await DownloadService.handle(context, controller, request);
           },
+        ),
+      ),
+    );
+  }
+
+  bool _isPdfUrl(String url) {
+    final path = Uri.tryParse(url)?.path.toLowerCase() ?? "";
+    return path.endsWith(".pdf");
+  }
+
+  String _fileNameFromUrl(String url) {
+    try {
+      final segments = Uri.parse(url).pathSegments;
+      if (segments.isNotEmpty && segments.last.isNotEmpty) {
+        return Uri.decodeComponent(segments.last);
+      }
+    } catch (_) {}
+    return "documento.pdf";
+  }
+
+  Future<void> _openPdf(
+    String url, {
+    String? userAgent,
+    String? fileName,
+  }) async {
+    final cookies = await CookieManager.instance().getCookies(
+      url: WebUri(url),
+      webViewController: _controller,
+    );
+    final cookie =
+        cookies.map((item) => "${item.name}=${item.value ?? ''}").join("; ");
+    final referer = (await _controller?.getUrl())?.toString();
+    if (!mounted) {
+      return;
+    }
+    final title = (fileName != null && fileName.trim().isNotEmpty)
+        ? fileName.trim()
+        : _fileNameFromUrl(url);
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PdfViewerPage(
+          remoteUrl: url,
+          title: title,
+          userAgent: userAgent ??
+              (AppConfig.desktopMode ? AppConfig.desktopUserAgent : null),
+          cookie: cookie.isEmpty ? null : cookie,
+          referer: referer,
         ),
       ),
     );
