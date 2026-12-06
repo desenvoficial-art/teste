@@ -1,6 +1,8 @@
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_pdfview/flutter_pdfview.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'download_service.dart';
 
@@ -48,6 +50,7 @@ class _PdfViewerPageState extends State<PdfViewerPage> {
       return;
     }
     try {
+      debugPrint('Abrindo PDF: ${widget.remoteUrl}');
       final file = await DownloadService.downloadToTemp(
         url: widget.remoteUrl!,
         fileName: widget.title,
@@ -63,6 +66,7 @@ class _PdfViewerPageState extends State<PdfViewerPage> {
         _loading = false;
       });
     } catch (error) {
+      debugPrint('Erro ao abrir PDF: $error');
       if (!mounted) {
         return;
       }
@@ -70,6 +74,29 @@ class _PdfViewerPageState extends State<PdfViewerPage> {
         _error = error.toString();
         _loading = false;
       });
+    }
+  }
+
+  Future<void> _retry() async {
+    setState(() {
+      _error = null;
+      _loading = true;
+      _path = null;
+    });
+    await _open();
+  }
+
+  Future<void> _openExternal() async {
+    final remote = widget.remoteUrl;
+    if (remote == null) {
+      return;
+    }
+    final uri = Uri.tryParse(remote);
+    if (uri == null) {
+      return;
+    }
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
     }
   }
 
@@ -100,7 +127,7 @@ class _PdfViewerPageState extends State<PdfViewerPage> {
     }
     if (_error != null || _path == null) {
       return Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -113,6 +140,33 @@ class _PdfViewerPageState extends State<PdfViewerPage> {
                 _error ?? '',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (widget.remoteUrl != null) ...[
+                const SizedBox(height: 16),
+                Text(
+                  widget.remoteUrl!,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Colors.grey,
+                      ),
+                ),
+              ],
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  OutlinedButton(
+                    onPressed: _retry,
+                    child: const Text('Tentar novamente'),
+                  ),
+                  if (widget.remoteUrl != null) ...[
+                    const SizedBox(width: 12),
+                    FilledButton(
+                      onPressed: _openExternal,
+                      child: const Text('Abrir no navegador'),
+                    ),
+                  ],
+                ],
               ),
             ],
           ),

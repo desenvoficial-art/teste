@@ -130,6 +130,10 @@ class _WebViewScreenState extends State<WebViewScreen> {
                 final id = args[0].toString();
                 final chunk = args[1] as String? ?? "";
                 final isLast = args[2] == true;
+                final mime = (args.length > 3
+                        ? (args[3] as String? ?? "")
+                        : "")
+                    .toLowerCase();
                 final buffer = _blobBuffers[id];
                 if (buffer == null) {
                   return;
@@ -137,7 +141,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
                 buffer.base64.write(chunk);
                 if (isLast) {
                   _blobBuffers.remove(id);
-                  DownloadService.saveBlobBuffer(context, buffer);
+                  _handleCompletedBlob(buffer, mime);
                 }
               },
             );
@@ -234,6 +238,15 @@ class _WebViewScreenState extends State<WebViewScreen> {
     String? userAgent,
     String? fileName,
   }) async {
+    final scheme = Uri.tryParse(url)?.scheme.toLowerCase() ?? "";
+    if (scheme == "blob") {
+      await _startBlobDownload(url, fileName: fileName);
+      return;
+    }
+    if (scheme == "data") {
+      await _openDataPdf(url, fileName);
+      return;
+    }
     final cookies = await CookieManager.instance().getCookies(
       url: WebUri(url),
       webViewController: _controller,
@@ -286,13 +299,77 @@ class _WebViewScreenState extends State<WebViewScreen> {
     );
   }
 
-  Future<void> _startBlobDownload(String blobUrl) async {
+  Future<void> _startBlobDownload(String blobUrl, {String? fileName}) async {
     final id = DateTime.now().microsecondsSinceEpoch.toString();
-    final fileName = "download_${DateTime.now().millisecondsSinceEpoch}";
-    _blobBuffers[id] = BlobBuffer(fileName: fileName);
+    final name = (fileName != null && fileName.trim().isNotEmpty)
+        ? fileName.trim()
+        : "download_${DateTime.now().millisecondsSinceEpoch}";
+    _blobBuffers[id] = BlobBuffer(fileName: name);
     await _controller?.evaluateJavascript(
       source: _buildBlobScript(blobUrl, id),
     );
+  }
+
+  Future<void> _handleCompletedBlob(BlobBuffer buffer, String mime) async {
+    if (mime.contains("pdf")) {
+      try {
+        final name = buffer.fileName.toLowerCase().endsWith(".pdf")
+            ? buffer.fileName
+            : "${buffer.fileName}.pdf";
+        final file = await DownloadService.saveBase64ToTemp(
+          buffer.base64.toString(),
+          name,
+        );
+        if (!mounted) {
+          return;
+        }
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => PdfViewerPage(filePath: file.path, title: name),
+          ),
+        );
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Falha ao abrir PDF: $error')),
+          );
+        }
+      }
+      return;
+    }
+    await DownloadService.saveBlobBuffer(context, buffer);
+  }
+
+  Future<void> _openDataPdf(String url, String? fileName) async {
+    final comma = url.indexOf(',');
+    if (comma <= 0) {
+      return;
+    }
+    final header = url.substring(0, comma).toLowerCase();
+    if (!header.contains('base64')) {
+      return;
+    }
+    try {
+      final data = url.substring(comma + 1);
+      final name = (fileName != null && fileName.trim().isNotEmpty)
+          ? fileName.trim()
+          : "documento.pdf";
+      final file = await DownloadService.saveBase64ToTemp(data, name);
+      if (!mounted) {
+        return;
+      }
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => PdfViewerPage(filePath: file.path, title: name),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Falha ao abrir PDF: $error')),
+        );
+      }
+    }
   }
 
   String _buildBlobScript(String blobUrl, String id) {
@@ -313,13 +390,13 @@ class _WebViewScreenState extends State<WebViewScreen> {
         var index = 0;
         function sendNext(){
           if (index >= base64.length) {
-            window.flutter_inappwebview.callHandler('blobDownload', id, '', true, '');
+            window.flutter_inappwebview.callHandler('blobDownload', id, '', true, blob.type || '');
             return;
           }
           var chunk = base64.substring(index, index + chunkSize);
           index += chunkSize;
           var isLast = index >= base64.length;
-          window.flutter_inappwebview.callHandler('blobDownload', id, chunk, isLast, '');
+          window.flutter_inappwebview.callHandler('blobDownload', id, chunk, isLast, blob.type || '');
           setTimeout(sendNext, 0);
         }
         sendNext();

@@ -70,6 +70,8 @@ class DownloadService {
         path,
         options: Options(
           followRedirects: true,
+          connectTimeout: const Duration(seconds: 20),
+          receiveTimeout: const Duration(seconds: 60),
           headers: {
             if (request.userAgent != null && request.userAgent!.isNotEmpty)
               'User-Agent': request.userAgent,
@@ -113,6 +115,8 @@ class DownloadService {
       path,
       options: Options(
         followRedirects: true,
+        connectTimeout: const Duration(seconds: 20),
+        receiveTimeout: const Duration(seconds: 60),
         headers: {
           if (userAgent != null && userAgent.isNotEmpty)
             'User-Agent': userAgent,
@@ -122,6 +126,22 @@ class DownloadService {
       ),
     );
     return File(path);
+  }
+
+  static Future<File> saveBase64ToTemp(
+    String base64Data,
+    String fileName,
+  ) async {
+    final dir = await getTemporaryDirectory();
+    var safeName = _sanitize(fileName);
+    if (!safeName.toLowerCase().endsWith('.pdf')) {
+      safeName = '$safeName.pdf';
+    }
+    final path = await _uniquePath(dir, safeName);
+    final bytes = base64Decode(base64Data);
+    final file = File(path);
+    await file.writeAsBytes(bytes, flush: true);
+    return file;
   }
 
   static Future<void> saveBlobBuffer(
