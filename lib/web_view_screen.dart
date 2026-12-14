@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,6 +11,7 @@ import 'barcode_scanner_page.dart';
 import 'config.dart';
 import 'download_service.dart';
 import 'pdf_viewer_page.dart';
+import 'webview_preloader.dart';
 
 class WebViewScreen extends StatefulWidget {
   const WebViewScreen({super.key});
@@ -19,31 +21,50 @@ class WebViewScreen extends StatefulWidget {
 }
 
 class _WebViewScreenState extends State<WebViewScreen> {
-  static const String _desktopViewportScript =
-      "(function(){var head=document.head||document.getElementsByTagName('head')[0];"
-      "if(!head){return;}var meta=document.querySelector('meta[name=\"viewport\"]');"
-      "if(!meta){meta=document.createElement('meta');meta.setAttribute('name','viewport');"
-      "head.appendChild(meta);}meta.setAttribute('content','width=1280, user-scalable=yes');})();";
+  static const String _desktopViewportScript = '''
+(function() {
+  var attempts = 0;
+  function apply() {
+    var head = document.head || document.getElementsByTagName('head')[0];
+    if (!head) {
+      if (attempts++ < 40) {
+        setTimeout(apply, 25);
+      }
+      return;
+    }
+    var meta = document.querySelector('meta[name="viewport"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'viewport');
+      head.appendChild(meta);
+    }
+    meta.setAttribute('content', 'width=1280, user-scalable=yes');
+  }
+  apply();
+})();
+''';
 
   InAppWebViewController? _controller;
   String _title = AppConfig.appTitle;
   bool _loading = true;
+  bool _viewportInjected = false;
+  bool _preloadStopped = false;
   int _progress = 0;
   final Map<String, BlobBuffer> _blobBuffers = {};
 
   late final PullToRefreshController _pullToRefreshController =
       PullToRefreshController(
-    settings: PullToRefreshSettings(
-      color: AppConfig.fabColor,
-      backgroundColor: Colors.white,
-    ),
-    onRefresh: () async {
-      if (Platform.isAndroid) {
-        await _controller?.reload();
-        await _pullToRefreshController.endRefreshing();
-      }
-    },
-  );
+        settings: PullToRefreshSettings(
+          color: AppConfig.fabColor,
+          backgroundColor: Colors.white,
+        ),
+        onRefresh: () async {
+          if (Platform.isAndroid) {
+            await _controller?.reload();
+            await _pullToRefreshController.endRefreshing();
+          }
+        },
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -99,25 +120,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
         body: InAppWebView(
           key: const ValueKey('precificacaoWebView'),
           initialUrlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
-          initialSettings: InAppWebViewSettings(
-            javaScriptEnabled: true,
-            useShouldOverrideUrlLoading: true,
-            useWideViewPort: true,
-            loadWithOverviewMode: true,
-            supportZoom: true,
-            builtInZoomControls: true,
-            displayZoomControls: false,
-            thirdPartyCookiesEnabled: true,
-            domStorageEnabled: true,
-            databaseEnabled: true,
-            mediaPlaybackRequiresUserGesture: false,
-            allowFileAccess: false,
-            allowContentAccess: true,
-            mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
-            cacheEnabled: true,
-            userAgent:
-                AppConfig.desktopMode ? AppConfig.desktopUserAgent : "",
-          ),
+          initialSettings: AppConfig.webViewSettings(),
           pullToRefreshController: _pullToRefreshController,
           onWebViewCreated: (controller) {
             _controller = controller;
@@ -130,9 +133,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
                 final id = args[0].toString();
                 final chunk = args[1] as String? ?? "";
                 final isLast = args[2] == true;
-                final mime = (args.length > 3
-                        ? (args[3] as String? ?? "")
-                        : "")
+                final mime = (args.length > 3 ? (args[3] as String? ?? "") : "")
                     .toLowerCase();
                 final buffer = _blobBuffers[id];
                 if (buffer == null) {
@@ -146,19 +147,50 @@ class _WebViewScreenState extends State<WebViewScreen> {
               },
             );
           },
+          onLoadStart: (controller, url) {
+            _viewportInjected = false;
+            if (!mounted) return;
+            setState(() {
+              _progress = 0;
+              _loading = true;
+            });
+          },
           onLoadStop: (controller, url) async {
             await _pullToRefreshController.endRefreshing();
-            if (AppConfig.desktopMode) {
-              await controller.evaluateJavascript(
-                source: _desktopViewportScript,
+            if (!_preloadStopped) {
+              _preloadStopped = true;
+              unawaited(
+                Future<void>.delayed(
+                  const Duration(seconds: 3),
+                  WebViewPreloader.stop,
+                ),
               );
             }
           },
-          onProgressChanged: (controller, progress) {
-            setState(() {
-              _progress = progress;
-              _loading = progress < 100;
-            });
+          onProgressChanged: (controller, progress) async {
+            if (AppConfig.desktopMode && !_viewportInjected && progress >= 20) {
+              _viewportInjected = true;
+              try {
+                await controller.evaluateJavascript(
+                  source: _desktopViewportScript,
+                );
+              } catch (_) {
+                _viewportInjected = false;
+              }
+            }
+
+            final loading = progress < 100;
+            final changedEnough =
+                progress == 100 ||
+                progress == 0 ||
+                (progress - _progress).abs() >= 5 ||
+                loading != _loading;
+            if (changedEnough && mounted) {
+              setState(() {
+                _progress = progress;
+                _loading = loading;
+              });
+            }
             if (progress >= 100) {
               _pullToRefreshController.endRefreshing();
             }
@@ -188,8 +220,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
               return NavigationActionPolicy.CANCEL;
             }
             final host = uri.host.toLowerCase();
-            final allowed = AppConfig.allowedDomains
-                .any((domain) => host == domain || host.endsWith(".$domain"));
+            final allowed = AppConfig.allowedDomains.any(
+              (domain) => host == domain || host.endsWith(".$domain"),
+            );
             if (!allowed) {
               await _openExternal(uri.toString());
               return NavigationActionPolicy.CANCEL;
@@ -200,7 +233,8 @@ class _WebViewScreenState extends State<WebViewScreen> {
             final url = request.url.toString();
             final fileName = request.suggestedFilename ?? "";
             final mimeType = request.mimeType ?? "";
-            final isPdf = mimeType.toLowerCase().contains("pdf") ||
+            final isPdf =
+                mimeType.toLowerCase().contains("pdf") ||
                 fileName.toLowerCase().endsWith(".pdf") ||
                 _isPdfUrl(url);
             if (isPdf) {
@@ -251,8 +285,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
       url: WebUri(url),
       webViewController: _controller,
     );
-    final cookie =
-        cookies.map((item) => "${item.name}=${item.value ?? ''}").join("; ");
+    final cookie = cookies
+        .map((item) => "${item.name}=${item.value ?? ''}")
+        .join("; ");
     final referer = (await _controller?.getUrl())?.toString();
     if (!mounted) {
       return;
@@ -265,7 +300,8 @@ class _WebViewScreenState extends State<WebViewScreen> {
         builder: (_) => PdfViewerPage(
           remoteUrl: url,
           title: title,
-          userAgent: userAgent ??
+          userAgent:
+              userAgent ??
               (AppConfig.desktopMode ? AppConfig.desktopUserAgent : null),
           cookie: cookie.isEmpty ? null : cookie,
           referer: referer,
@@ -330,9 +366,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
         );
       } catch (error) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Falha ao abrir PDF: $error')),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text('Falha ao abrir PDF: $error')));
         }
       }
       return;
@@ -365,9 +401,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
       );
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Falha ao abrir PDF: $error')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Falha ao abrir PDF: $error')));
       }
     }
   }
