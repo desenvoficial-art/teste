@@ -1,14 +1,10 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import 'config.dart';
-import 'web_view_screen.dart';
-import 'webview_preloader.dart';
+import 'login_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  unawaited(WebViewPreloader.start());
   runApp(const PrecificacaoApp());
 }
 
@@ -25,7 +21,7 @@ class PrecificacaoApp extends StatelessWidget {
         colorSchemeSeed: AppConfig.fabColor,
         scaffoldBackgroundColor: Colors.white,
       ),
-      home: const WebViewScreen(),
+      home: const LoginScreen(),
     );
   }
 }

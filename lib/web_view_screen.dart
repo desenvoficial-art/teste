@@ -11,7 +11,6 @@ import 'barcode_scanner_page.dart';
 import 'config.dart';
 import 'download_service.dart';
 import 'pdf_viewer_page.dart';
-import 'webview_preloader.dart';
 
 class WebViewScreen extends StatefulWidget {
   const WebViewScreen({super.key});
@@ -48,8 +47,8 @@ class _WebViewScreenState extends State<WebViewScreen> {
   String _title = AppConfig.appTitle;
   bool _loading = true;
   bool _viewportInjected = false;
-  bool _preloadStopped = false;
   bool _waitingLoginRedirect = true;
+  Timer? _loginRedirectTimer;
   int _progress = 0;
   final Map<String, BlobBuffer> _blobBuffers = {};
 
@@ -71,27 +70,42 @@ class _WebViewScreenState extends State<WebViewScreen> {
     if (url == null) return;
     final uri = Uri.tryParse(url.toString());
     if (uri == null) return;
-    if (uri.host.toLowerCase() != 'minhaloja.americanas.io') return;
+    if (uri.host.toLowerCase() != 'minhaloja.americanas.io') {
+      _loginRedirectTimer?.cancel();
+      return;
+    }
 
     final path = uri.path.toLowerCase();
     if (path == AppConfig.loginPath ||
         path.startsWith('${AppConfig.loginPath}/')) {
+      _loginRedirectTimer?.cancel();
       _waitingLoginRedirect = true;
       return;
     }
     if (!_waitingLoginRedirect) return;
 
     if (path == AppConfig.singleTagsPath.toLowerCase()) {
+      _loginRedirectTimer?.cancel();
       _waitingLoginRedirect = false;
       return;
     }
 
-    _waitingLoginRedirect = false;
-    unawaited(
-      controller.loadUrl(
-        urlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
-      ),
-    );
+    _loginRedirectTimer?.cancel();
+    _loginRedirectTimer = Timer(const Duration(milliseconds: 700), () {
+      if (!mounted || !_waitingLoginRedirect) return;
+      _waitingLoginRedirect = false;
+      unawaited(
+        controller.loadUrl(
+          urlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
+        ),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _loginRedirectTimer?.cancel();
+    super.dispose();
   }
 
   @override
@@ -147,7 +161,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
         ),
         body: InAppWebView(
           key: const ValueKey('precificacaoWebView'),
-          initialUrlRequest: URLRequest(url: WebUri(AppConfig.loginUrl)),
+          initialUrlRequest: URLRequest(url: WebUri(AppConfig.ssoUrl)),
           initialSettings: AppConfig.webViewSettings(),
           pullToRefreshController: _pullToRefreshController,
           onWebViewCreated: (controller) {
@@ -185,15 +199,6 @@ class _WebViewScreenState extends State<WebViewScreen> {
           },
           onLoadStop: (controller, url) async {
             await _pullToRefreshController.endRefreshing();
-            if (!_preloadStopped) {
-              _preloadStopped = true;
-              unawaited(
-                Future<void>.delayed(
-                  const Duration(seconds: 3),
-                  WebViewPreloader.stop,
-                ),
-              );
-            }
             _handleNavigation(controller, url);
           },
           onUpdateVisitedHistory: (controller, url, isReload) {
