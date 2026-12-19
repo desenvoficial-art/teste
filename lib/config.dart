@@ -3,8 +3,12 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 class AppConfig {
   static const String appTitle = 'Precificação';
-  static const String websiteUrl =
-      'https://minhaloja.americanas.io/precificacao/etiquetas/imprimir-etiquetas-avulsas';
+  static const String baseUrl = 'https://minhaloja.americanas.io';
+  static const String loginPath = '/login';
+  static const String loginUrl = '$baseUrl$loginPath';
+  static const String singleTagsPath =
+      '/precificacao/etiquetas/imprimir-etiquetas-avulsas';
+  static const String websiteUrl = '$baseUrl$singleTagsPath';
 
   static const Color toolbarColor = Color(0xFFFFFFFF);
   static const Color fabColor = Color(0xFFE60014);

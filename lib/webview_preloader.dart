@@ -11,7 +11,7 @@ class WebViewPreloader {
     if (_headless != null) return;
 
     final headless = HeadlessInAppWebView(
-      initialUrlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
+      initialUrlRequest: URLRequest(url: WebUri(AppConfig.loginUrl)),
       initialSettings: AppConfig.webViewSettings(),
     );
     _headless = headless;

@@ -49,6 +49,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
   bool _loading = true;
   bool _viewportInjected = false;
   bool _preloadStopped = false;
+  bool _waitingLoginRedirect = true;
   int _progress = 0;
   final Map<String, BlobBuffer> _blobBuffers = {};
 
@@ -65,6 +66,33 @@ class _WebViewScreenState extends State<WebViewScreen> {
           }
         },
       );
+
+  void _handleNavigation(InAppWebViewController controller, WebUri? url) {
+    if (url == null) return;
+    final uri = Uri.tryParse(url.toString());
+    if (uri == null) return;
+    if (uri.host.toLowerCase() != 'minhaloja.americanas.io') return;
+
+    final path = uri.path.toLowerCase();
+    if (path == AppConfig.loginPath ||
+        path.startsWith('${AppConfig.loginPath}/')) {
+      _waitingLoginRedirect = true;
+      return;
+    }
+    if (!_waitingLoginRedirect) return;
+
+    if (path == AppConfig.singleTagsPath.toLowerCase()) {
+      _waitingLoginRedirect = false;
+      return;
+    }
+
+    _waitingLoginRedirect = false;
+    unawaited(
+      controller.loadUrl(
+        urlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -119,7 +147,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
         ),
         body: InAppWebView(
           key: const ValueKey('precificacaoWebView'),
-          initialUrlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
+          initialUrlRequest: URLRequest(url: WebUri(AppConfig.loginUrl)),
           initialSettings: AppConfig.webViewSettings(),
           pullToRefreshController: _pullToRefreshController,
           onWebViewCreated: (controller) {
@@ -166,6 +194,10 @@ class _WebViewScreenState extends State<WebViewScreen> {
                 ),
               );
             }
+            _handleNavigation(controller, url);
+          },
+          onUpdateVisitedHistory: (controller, url, isReload) {
+            _handleNavigation(controller, url);
           },
           onProgressChanged: (controller, progress) async {
             if (AppConfig.desktopMode && !_viewportInjected && progress >= 20) {
