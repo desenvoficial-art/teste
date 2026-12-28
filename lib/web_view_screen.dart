@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -43,12 +44,53 @@ class _WebViewScreenState extends State<WebViewScreen> {
 })();
 ''';
 
+  static const String _tokenCaptureScript = '''
+(function() {
+  try {
+    var hash = window.location.hash || '';
+    var search = window.location.search || '';
+    var hashQuery = hash.charAt(0) === '#' ? hash.substring(1) : hash;
+    var token = null;
+    if (hashQuery) {
+      try {
+        var params = new URLSearchParams(hashQuery);
+        token = params.get('token') || params.get('newToken');
+      } catch (e) {}
+      if (!token) {
+        var match = hashQuery.match(/(?:^|[?&])(?:token|newToken)=([^&]+)/);
+        if (match) {
+          try { token = decodeURIComponent(match[1]); } catch (e) { token = match[1]; }
+        }
+      }
+    }
+    if (!token && search) {
+      try {
+        var searchParams = new URLSearchParams(search);
+        token = searchParams.get('token') || searchParams.get('newToken');
+      } catch (e) {}
+    }
+    if (token) {
+      if (token.indexOf('Bearer ') === 0) {
+        token = token.substring(7).trim();
+      }
+      if (token.length > 50) {
+        sessionStorage.setItem('token', token);
+      }
+    }
+  } catch (e) {}
+})();
+''';
+
   InAppWebViewController? _controller;
   String _title = AppConfig.appTitle;
   bool _loading = true;
   bool _viewportInjected = false;
   bool _waitingLoginRedirect = true;
-  Timer? _loginRedirectTimer;
+  bool _finishingLogin = false;
+  String? _capturedToken;
+  String? _lastMainUrl;
+  Timer? _tokenRetryTimer;
+  int _tokenRetryAttempts = 0;
   int _progress = 0;
   final Map<String, BlobBuffer> _blobBuffers = {};
 
@@ -66,45 +108,200 @@ class _WebViewScreenState extends State<WebViewScreen> {
         },
       );
 
-  void _handleNavigation(InAppWebViewController controller, WebUri? url) {
-    if (url == null) return;
-    final uri = Uri.tryParse(url.toString());
-    if (uri == null) return;
-    if (uri.host.toLowerCase() != 'minhaloja.americanas.io') {
-      _loginRedirectTimer?.cancel();
-      return;
+  String? _extractTokenFromUrl(String? rawUrl) {
+    if (rawUrl == null || rawUrl.isEmpty) return null;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return null;
+
+    String? token =
+        uri.queryParameters['token'] ?? uri.queryParameters['newToken'];
+    if (token == null && uri.fragment.isNotEmpty) {
+      final fragment = uri.fragment;
+      final queryIndex = fragment.indexOf('?');
+      final queryPart = queryIndex >= 0
+          ? fragment.substring(queryIndex + 1)
+          : fragment;
+      if (queryPart.isNotEmpty) {
+        try {
+          final params = Uri.splitQueryString(queryPart);
+          token = params['token'] ?? params['newToken'];
+        } catch (_) {}
+      }
+      if (token == null) {
+        final match = RegExp(
+          r'(?:^|[?&])(?:newToken|token)=([^&]+)',
+        ).firstMatch(fragment);
+        if (match != null) {
+          token = _decode(match.group(1)!);
+        }
+      }
     }
+    if (token == null) {
+      final match = RegExp(
+        r'[?#&](?:newToken|token)=([^&]+)',
+      ).firstMatch(rawUrl);
+      if (match != null) {
+        token = _decode(match.group(1)!);
+      }
+    }
+
+    token = token?.trim();
+    if (token != null && token.toLowerCase().startsWith('bearer ')) {
+      token = token.substring(7).trim();
+    }
+    if (token == null || token.length <= 50) return null;
+    return token;
+  }
+
+  String _decode(String value) {
+    try {
+      return Uri.decodeComponent(value);
+    } catch (_) {
+      return value;
+    }
+  }
+
+  void _captureTokenFromUrl(String? rawUrl) {
+    final token = _extractTokenFromUrl(rawUrl);
+    if (token == null) return;
+    _capturedToken = token;
+    _tokenRetryAttempts = 0;
+  }
+
+  String _cleanJsString(dynamic result) {
+    if (result == null) return '';
+    var text = result.toString().trim();
+    if (text == 'null' || text == 'undefined') return '';
+    if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is String) return decoded.trim();
+      } catch (_) {
+        text = text.substring(1, text.length - 1);
+      }
+    }
+    return text.replaceAll('"', '').trim();
+  }
+
+  Future<String?> _readStoredToken(InAppWebViewController controller) async {
+    try {
+      final result = await controller.evaluateJavascript(
+        source:
+            "(()=>{try{return sessionStorage.getItem('token')||sessionStorage.getItem('newToken')||localStorage.getItem('token')||localStorage.getItem('newToken')||'';}catch(e){return '';}})()",
+      );
+      final value = _cleanJsString(result);
+      if (value.length > 50) return value;
+    } catch (_) {}
+
+    try {
+      final result = await controller.evaluateJavascript(
+        source:
+            "(()=>{try{return document.cookie||'';}catch(e){return '';}})()",
+      );
+      final cookies = _cleanJsString(result);
+      for (final part in cookies.split(';')) {
+        final index = part.indexOf('=');
+        if (index <= 0) continue;
+        final name = part.substring(0, index).trim();
+        final value = part.substring(index + 1).trim();
+        if ((name == 'newToken' || name == 'token' || name == 'rc-newToken') &&
+            value.length > 50) {
+          return value;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<bool> _storeTokenInSession(
+    InAppWebViewController controller,
+    String token,
+  ) async {
+    final jsToken = jsonEncode(token);
+    try {
+      final result = await controller.evaluateJavascript(
+        source:
+            "(()=>{try{sessionStorage.setItem('token',$jsToken);return sessionStorage.getItem('token')||'';}catch(e){return '';}})()",
+      );
+      return _cleanJsString(result) == token;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _noteNavigation(String? rawUrl) {
+    if (rawUrl == null) return;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return;
+    if (uri.host.toLowerCase() != 'minhaloja.americanas.io') return;
+    _lastMainUrl = rawUrl;
+    final path = uri.path.toLowerCase();
+    if (path == AppConfig.loginPath ||
+        path.startsWith('${AppConfig.loginPath}/')) {
+      _waitingLoginRedirect = true;
+      _tokenRetryTimer?.cancel();
+      _tokenRetryAttempts = 0;
+    }
+  }
+
+  void _scheduleTokenRetry(InAppWebViewController controller) {
+    if (_tokenRetryAttempts >= 20) return;
+    _tokenRetryAttempts++;
+    _tokenRetryTimer?.cancel();
+    _tokenRetryTimer = Timer(const Duration(milliseconds: 500), () {
+      if (!mounted || !_waitingLoginRedirect || _finishingLogin) return;
+      unawaited(_tryFinishLogin(controller, _lastMainUrl));
+    });
+  }
+
+  Future<void> _tryFinishLogin(
+    InAppWebViewController controller,
+    String? rawUrl,
+  ) async {
+    if (_finishingLogin || !_waitingLoginRedirect || rawUrl == null) return;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return;
+    if (uri.host.toLowerCase() != 'minhaloja.americanas.io') return;
 
     final path = uri.path.toLowerCase();
     if (path == AppConfig.loginPath ||
         path.startsWith('${AppConfig.loginPath}/')) {
-      _loginRedirectTimer?.cancel();
       _waitingLoginRedirect = true;
       return;
     }
-    if (!_waitingLoginRedirect) return;
 
-    if (path == AppConfig.singleTagsPath.toLowerCase()) {
-      _loginRedirectTimer?.cancel();
-      _waitingLoginRedirect = false;
+    _captureTokenFromUrl(rawUrl);
+    final pathIsTarget = path == AppConfig.singleTagsPath.toLowerCase();
+    var token = _capturedToken ?? await _readStoredToken(controller);
+    if (token == null) {
+      _scheduleTokenRetry(controller);
       return;
     }
 
-    _loginRedirectTimer?.cancel();
-    _loginRedirectTimer = Timer(const Duration(milliseconds: 700), () {
-      if (!mounted || !_waitingLoginRedirect) return;
-      _waitingLoginRedirect = false;
-      unawaited(
-        controller.loadUrl(
-          urlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
-        ),
+    _capturedToken = token;
+    _finishingLogin = true;
+    _tokenRetryTimer?.cancel();
+    final stored = await _storeTokenInSession(controller, token);
+    if (!mounted) return;
+    if (!stored) {
+      _finishingLogin = false;
+      _scheduleTokenRetry(controller);
+      return;
+    }
+
+    _waitingLoginRedirect = false;
+    _tokenRetryAttempts = 0;
+    if (!pathIsTarget) {
+      await controller.loadUrl(
+        urlRequest: URLRequest(url: WebUri(AppConfig.websiteUrl)),
       );
-    });
+    }
+    _finishingLogin = false;
   }
 
   @override
   void dispose() {
-    _loginRedirectTimer?.cancel();
+    _tokenRetryTimer?.cancel();
     super.dispose();
   }
 
@@ -163,6 +360,13 @@ class _WebViewScreenState extends State<WebViewScreen> {
           key: const ValueKey('precificacaoWebView'),
           initialUrlRequest: URLRequest(url: WebUri(AppConfig.ssoUrl)),
           initialSettings: AppConfig.webViewSettings(),
+          initialUserScripts: UnmodifiableListView([
+            UserScript(
+              source: _tokenCaptureScript,
+              injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+              forMainFrameOnly: true,
+            ),
+          ]),
           pullToRefreshController: _pullToRefreshController,
           onWebViewCreated: (controller) {
             _controller = controller;
@@ -191,6 +395,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
           },
           onLoadStart: (controller, url) {
             _viewportInjected = false;
+            final rawUrl = url?.toString();
+            _captureTokenFromUrl(rawUrl);
+            _noteNavigation(rawUrl);
             if (!mounted) return;
             setState(() {
               _progress = 0;
@@ -199,10 +406,16 @@ class _WebViewScreenState extends State<WebViewScreen> {
           },
           onLoadStop: (controller, url) async {
             await _pullToRefreshController.endRefreshing();
-            _handleNavigation(controller, url);
+            final rawUrl = url?.toString();
+            _captureTokenFromUrl(rawUrl);
+            _noteNavigation(rawUrl);
+            await _tryFinishLogin(controller, rawUrl);
           },
           onUpdateVisitedHistory: (controller, url, isReload) {
-            _handleNavigation(controller, url);
+            final rawUrl = url?.toString();
+            _captureTokenFromUrl(rawUrl);
+            _noteNavigation(rawUrl);
+            unawaited(_tryFinishLogin(controller, rawUrl));
           },
           onProgressChanged: (controller, progress) async {
             if (AppConfig.desktopMode && !_viewportInjected && progress >= 20) {
@@ -243,6 +456,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
             if (uri == null) {
               return NavigationActionPolicy.ALLOW;
             }
+            final rawUrl = uri.toString();
+            _captureTokenFromUrl(rawUrl);
+            _noteNavigation(rawUrl);
             final scheme = uri.scheme.toLowerCase();
             if (_isPdfUrl(uri.toString())) {
               await _openPdf(uri.toString());
